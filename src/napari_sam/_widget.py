@@ -1157,9 +1157,19 @@ class SamWidget(QWidget):
                 colors = [color] * len(label_points)
                 colors_flattended.extend(colors)
 
+        add_points_kwargs = dict(
+            name=self.points_layer_name,
+            data=np.asarray(points_flattened),
+            face_color=colors_flattended,
+            size=self.point_size,
+        )
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", category=UserWarning)
-            self.points_layer = self.viewer.add_points(name=self.points_layer_name, data=np.asarray(points_flattened), face_color=colors_flattended, edge_color="white", size=self.point_size)
+            try:
+                self.points_layer = self.viewer.add_points(edge_color="white", **add_points_kwargs)
+            except TypeError:
+                # In newer versions of napari, the edge_color parameter is removed
+                self.points_layer = self.viewer.add_points(border_color="white", **add_points_kwargs)
         self.points_layer.editable = False
 
         if selected_layer is not None:
