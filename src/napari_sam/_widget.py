@@ -9,6 +9,8 @@ from collections import deque, defaultdict
 import inspect
 from segment_anything import SamPredictor, build_sam_vit_h, build_sam_vit_l, build_sam_vit_b
 from segment_anything.automatic_mask_generator import SamAutomaticMaskGenerator
+from sam2.build_sam import build_sam2
+from sam2.sam2_image_predictor import SAM2ImagePredictor
 from napari_sam.utils import normalize
 import torch
 from vispy.util.keys import CONTROL
@@ -46,6 +48,10 @@ SAM_MODELS = {
     "vit_l": {"filename": "sam_vit_l_0b3195.pth", "url": "https://dl.fbaipublicfiles.com/segment_anything/sam_vit_l_0b3195.pth", "model": build_sam_vit_l},
     "vit_b": {"filename": "sam_vit_b_01ec64.pth", "url": "https://dl.fbaipublicfiles.com/segment_anything/sam_vit_b_01ec64.pth", "model": build_sam_vit_b},
     "MedSAM": {"filename": "sam_vit_b_01ec64_medsam.pth", "url": "https://syncandshare.desy.de/index.php/s/yLfdFbpfEGSHJWY/download/medsam_20230423_vit_b_0.0.1.pth", "model": build_sam_vit_b},
+    "sam2_tiny": {"filename": "sam2.1_hiera_tiny.pt", "url": "https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_tiny.pt", "config":"configs/sam2.1/sam2.1_hiera_t.yaml", "model": build_sam2},
+    "sam2_small": {"filename": "sam2.1_hiera_small.pt", "url": "https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_small.pt", "config":"configs/sam2.1/sam2.1_hiera_s.yaml", "model": build_sam2},
+    "sam2_basePlus": {"filename": "sam2.1_hiera_base_plus.pt", "url": "https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_base_plus.pt", "config":"configs/sam2.1/sam2.1_hiera_b+.yaml", "model": build_sam2},
+    "sam2_large": {"filename": "sam2.1_hiera_large.pt", "url": "https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_large.pt", "config":"configs/sam2.1/sam2.1_hiera_l.yaml", "model": build_sam2},
 }
 
 
@@ -254,6 +260,7 @@ class SamWidget(QWidget):
 
         self.setLayout(main_layout)
 
+        self.model_type = None
         self.image_name = None
         self.image_layer = None
         self.label_layer = None
@@ -496,29 +503,19 @@ class SamWidget(QWidget):
                 if index >= 0:
                     combobox_dict["combobox"].setCurrentIndex(index)
 
-        # Inform all comboboxes on layer changes with the viewer.layer_change event
+        # Listen for inserted and removed events on the layers list
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", category=FutureWarning)
-            self.viewer.events.layers_change.connect(self._on_layers_changed)
+            self.viewer.layers.events.inserted.connect(self._on_layers_changed)
+            self.viewer.layers.events.removed.connect(self._on_layers_changed)
 
-        # viewer.layer_change event does not inform about layer name changes, so we have to register a separate event to each layer and each layer that will be created
-
-        # Register an event to all existing layers
-        for layer_name in self.get_layer_names():
-            layer = self.viewer.layers[layer_name]
-
-            @layer.events.name.connect
-            def _on_rename(name_event):
-                self._on_layers_changed()
-
-        # Register an event to all layers that will be created
-        @self.viewer.layers.events.inserted.connect
-        def _on_insert(event):
-            layer = event.value
-
-            @layer.events.name.connect
-            def _on_rename(name_event):
-                self._on_layers_changed()
+        # Connect to name change for all existing layers
+        for layer in self.viewer.layers:
+            try:
+                layer.events.name.disconnect(self._on_layers_changed)
+            except Exception:
+                pass
+            layer.events.name.connect(self._on_layers_changed)
 
         self._init_comboboxes_callback()
 
@@ -531,6 +528,15 @@ class SamWidget(QWidget):
             index = combobox_dict["combobox"].findText(layer, QtCore.Qt.MatchFixedString)
             if index >= 0:
                 combobox_dict["combobox"].setCurrentIndex(index)
+
+        # Reconnect name event for all layers to ensure we catch renames
+        for layer in self.viewer.layers:
+            try:
+                layer.events.name.disconnect(self._on_layers_changed)
+            except Exception:
+                pass
+            layer.events.name.connect(self._on_layers_changed)
+
         self._on_layers_changed_callback()
 
     def get_layer_names(self, type="all", exclude_hidden=True):
@@ -560,13 +566,21 @@ class SamWidget(QWidget):
         self.cb_model_type.setEnabled(False)
         self.btn_load_model.setEnabled(False)
         model_types = list(SAM_MODELS.keys())
-        model_type = model_types[self.cb_model_type.currentIndex()]
-        self.sam_model = SAM_MODELS[model_type]["model"](
-            self.get_weights_path(model_type)
-        )
-        self.sam_model.to(self.device)
-        self.sam_predictor = SamPredictor(self.sam_model)
-        self.loaded_model = model_type
+        self.model_type = model_types[self.cb_model_type.currentIndex()]
+
+        if "sam2" in self.model_type:
+            model_cfg = SAM_MODELS[self.model_type]["config"]
+            self.sam_model = SAM_MODELS[self.model_type]["model"](model_cfg,
+                self.get_weights_path(self.model_type), device=self.device
+            )
+            self.sam_predictor = SAM2ImagePredictor(self.sam_model)
+        else:
+            self.sam_model = SAM_MODELS[self.model_type]["model"](
+                self.get_weights_path(self.model_type)
+            )
+            self.sam_model.to(self.device)
+            self.sam_predictor = SamPredictor(self.sam_model)
+        self.loaded_model = self.model_type
         self.update_model_type_combobox()
         self.cb_model_type.setEnabled(True)
         self.btn_load_model.setEnabled(True)
@@ -886,7 +900,7 @@ class SamWidget(QWidget):
                 contrast_limits = self.image_layer.contrast_limits
                 image = normalize(image, source_limits=contrast_limits, target_limits=(0, 255)).astype(np.uint8)
             self.sam_predictor.set_image(image)
-            self.sam_features = self.sam_predictor.features
+            self.sam_features = self.sam_predictor._features if "sam2" in self.model_type else self.sam_predictor.features
         elif self.image_layer.ndim == 3:
             l_creating_features= QLabel("Creating SAM image embedding:")
             self.layout().addWidget(l_creating_features)
@@ -903,7 +917,7 @@ class SamWidget(QWidget):
                 contrast_limits = self.image_layer.contrast_limits
                 image_slice = normalize(image_slice, source_limits=contrast_limits, target_limits=(0, 255)).astype(np.uint8)
                 self.sam_predictor.set_image(image_slice)
-                self.sam_features.append(self.sam_predictor.features)
+                self.sam_features.append(self.sam_predictor.features) # TODO: Changes needed for sam2 model
                 progress_bar.setValue(index+1)
                 QApplication.processEvents()
                 progress_bar.deleteLater()
@@ -1024,7 +1038,7 @@ class SamWidget(QWidget):
     def predict_sam(self, points, labels, bbox, x_coord=None):
         if self.image_layer.ndim == 2:
             if points is not None:
-                points = np.flip(points, axis=-1)
+                points = np.flip(points, axis=-1).copy()
                 labels = np.asarray(labels)
             if bbox is not None:
                 top_left_coord, bottom_right_coord = self.find_corners(bbox)
@@ -1159,7 +1173,7 @@ class SamWidget(QWidget):
 
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", category=UserWarning)
-            self.points_layer = self.viewer.add_points(name=self.points_layer_name, data=np.asarray(points_flattened), face_color=colors_flattended, edge_color="white", size=self.point_size)
+            self.points_layer = self.viewer.add_points(name=self.points_layer_name, data=np.asarray(points_flattened), face_color=colors_flattended, size=self.point_size)
         self.points_layer.editable = False
 
         if selected_layer is not None:
